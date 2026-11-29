@@ -12,8 +12,6 @@ Ideas not built yet, roughly in priority order. Done items are in the README.
 
 ## Vault hygiene
 
-- **Vault health report**: weak, reused or breached passwords (HIBP, k-anonymity), sites without 2FA, non-HTTPS URLs.
-- **Password history and trash** with restore.
 - **Attachments**: upload, download, preview, client-side encrypted.
 - **2FA at login**: only authenticator app and email are supported today; add YubiKey / FIDO2.
 

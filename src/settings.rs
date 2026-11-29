@@ -33,10 +33,11 @@ pub struct GlobalSettings {
     pub theme: i32, // 0 system, 1 light, 2 dark
     pub language: i32,
     pub auto_update: bool, // download updates in the background and notify when ready
+    pub breach_check: bool, // health report: look passwords up in Have I Been Pwned (k-anonymity range queries)
 }
 impl Default for GlobalSettings {
     fn default() -> Self {
-        Self { keep_background: true, autostart: false, start_hidden: false, hw_accel: true, offline_cache: true, ssh_agent: false, ssh_approval: 1, quick_copy: true, global_shortcut: true, theme: 2, language: 0, auto_update: true }
+        Self { keep_background: true, autostart: false, start_hidden: false, hw_accel: true, offline_cache: true, ssh_agent: false, ssh_approval: 1, quick_copy: true, global_shortcut: true, theme: 2, language: 0, auto_update: true, breach_check: true }
     }
 }
 

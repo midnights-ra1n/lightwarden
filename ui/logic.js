@@ -76,6 +76,36 @@
     } catch { return ''; }
   }
 
-  const api = { esc, SECRET, tokens, inFolder, filterItems, buildTree, flatten, highlight, host };
+  // Rough strength in bits: length × log2(size of the character classes used), like the generator meter.
+  function strength(pw) {
+    const pool = [[/[a-z]/, 26], [/[A-Z]/, 26], [/[0-9]/, 10], [/[^a-zA-Z0-9]/, 33]].reduce((n, [re, k]) => re.test(pw) ? n + k : n, 0);
+    return pool ? Math.round([...pw].length * Math.log2(pool)) : 0;
+  }
+  const WEAK_BITS = 50;
+
+  // True if the host or one of its parent domains is in the set ("www.github.com" matches "github.com").
+  const listed = (sites, h) => { for (; h.includes('.'); h = h.slice(h.indexOf('.') + 1)) if (sites.has(h)) return true; return false; };
+
+  // Health issues per login id: 'breached', 'weak', 'reused', 'no2fa', 'http'. Only logins with an issue are in the map.
+  // breached: id -> times seen (from HIBP); totpSites: domains offering TOTP, null when unknown (check skipped).
+  function health(items, { breached = {}, totpSites = null } = {}) {
+    const logins = items.filter((i) => i.kind === 1);
+    const uses = new Map();
+    for (const i of logins) if (i.data.password) uses.set(i.data.password, (uses.get(i.data.password) || 0) + 1);
+    const sites = totpSites && new Set(totpSites);
+    const out = new Map();
+    for (const i of logins) {
+      const pw = i.data.password, uri = i.data.uri || '', h = host(uri).toLowerCase(), issues = [];
+      if (breached[i.id]) issues.push('breached');
+      if (pw && strength(pw) < WEAK_BITS) issues.push('weak');
+      if (pw && uses.get(pw) > 1) issues.push('reused');
+      if (sites && h && !i.data.totp && listed(sites, h)) issues.push('no2fa');
+      if (/^http:\/\//i.test(uri.trim())) issues.push('http');
+      if (issues.length) out.set(i.id, issues);
+    }
+    return out;
+  }
+
+  const api = { esc, SECRET, tokens, inFolder, filterItems, buildTree, flatten, highlight, host, strength, health };
   if (typeof module !== 'undefined') module.exports = api; else root.L = api;
 })(this);

@@ -52,7 +52,7 @@ fn g<'a>(v: &'a Value, k: &str) -> &'a Value {
 }
 fn gs(v: &Value, k: &str) -> String { g(v, k).as_str().unwrap_or("").to_string() }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(30))).build().into()
 }
 /// Cheap reachability probe (the identity server's discovery document).
