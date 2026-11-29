@@ -20,9 +20,9 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 #[cfg(target_os = "macos")]
-use tauri::menu::{CheckMenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
+use tauri::menu::{CheckMenuItem, Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
 #[cfg(not(target_os = "linux"))]
-use tauri::{menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}};
+use tauri::{menu::{Menu, MenuItem, PredefinedMenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 
@@ -168,24 +168,44 @@ fn offline_state(s: S) -> bool {
     a.store.global.offline_cache && a.sessions.get(&e).is_some_and(|x| x.lock().unwrap().offline)
 }
 
-/// Every 15 s: probes each unlocked account's server. Going down flips it to read-only; coming back re-syncs it.
+/// Every 15 s: probes the current account's server for the tray status line, and (offline mode) each unlocked
+/// account's server: going down flips it to read-only; coming back re-syncs it.
 fn watch_servers(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(15));
-        let list: Vec<_> = {
-            let state = app.state::<Mutex<App>>();
-            let a = state.lock().unwrap();
-            if !a.store.global.offline_cache { continue; }
-            a.sessions.iter().map(|(e, s)| (e.clone(), s.clone())).collect()
-        };
-        for (email, s) in list {
-            let (srv, was_off) = { let x = s.lock().unwrap(); (x.srv(), x.offline) };
-            let up = api::reachable(&srv);
-            if up == !was_off { continue; }
-            let off = if up { let mut x = s.lock().unwrap(); x.sync().is_err() && x.offline } else { s.lock().unwrap().offline = true; true };
-            if off != was_off { let _ = app.emit("net", email); }
+    std::thread::spawn(move || {
+        let mut shown = None; // last status put in the tray menu
+        loop {
+            let (current, list): (_, Vec<_>) = {
+                let state = app.state::<Mutex<App>>();
+                let a = state.lock().unwrap();
+                let current = a.store.accounts.get(a.store.current).and_then(|x| api::server(x.server_kind, &x.server_url).ok());
+                let list = if a.store.global.offline_cache { a.sessions.iter().map(|(e, s)| (e.clone(), s.clone())).collect() } else { vec![] };
+                (current, list)
+            };
+            let status = current.map(|srv| api::reachable(&srv));
+            if shown != Some(status) { shown = Some(status); set_server_status(&app, status); }
+            for (email, s) in list {
+                let (srv, was_off) = { let x = s.lock().unwrap(); (x.srv(), x.offline) };
+                let up = api::reachable(&srv);
+                if up == !was_off { continue; }
+                let off = if up { let mut x = s.lock().unwrap(); x.sync().is_err() && x.offline } else { s.lock().unwrap().offline = true; true };
+                if off != was_off { let _ = app.emit("net", email); }
+            }
+            std::thread::sleep(Duration::from_secs(15));
         }
     });
+}
+
+/// Status line at the top of the tray menu: is the current account's server reachable (None: no account)?
+fn set_server_status(app: &AppHandle, up: Option<bool>) {
+    let text = match up {
+        Some(true) => tx("✓ Serveur en ligne", "✓ Server online"),
+        Some(false) => tx("⚠ Serveur injoignable", "⚠ Server unreachable"),
+        None => tx("Aucun compte", "No account"),
+    };
+    #[cfg(not(target_os = "linux"))]
+    if let Some(i) = app.try_state::<MenuItem<tauri::Wry>>() { let _ = i.set_text(text); }
+    #[cfg(target_os = "linux")]
+    if let Some(h) = app.try_state::<ksni::blocking::Handle<linux_tray::Tray>>() { h.update(|t| t.status = text); }
 }
 #[tauri::command]
 async fn create_folder(path: String, s: S<'_>) -> Result<vault::Vault, String> { mutate(s, move |x| x.create_folder(&path)).await }
@@ -886,7 +906,7 @@ mod linux_tray {
     use super::{on_tray_menu, show_main, tray_click, tx, AppHandle};
     use ksni::{blocking::TrayMethods, menu::StandardItem, Icon, MenuItem, ToolTip};
 
-    pub struct Tray { app: AppHandle, icon: Icon }
+    pub struct Tray { app: AppHandle, icon: Icon, pub status: &'static str }
 
     impl ksni::Tray for Tray {
         fn id(&self) -> String { "lightwarden".into() }
@@ -903,6 +923,8 @@ mod linux_tray {
                 ..Default::default()
             }.into();
             vec![
+                StandardItem { label: self.status.into(), enabled: false, ..Default::default() }.into(),
+                MenuItem::Separator,
                 item("open", "Ouvrir Lightwarden", "Open Lightwarden"),
                 item("lock", "Verrouiller tous les coffres", "Lock all vaults"),
                 item("update", "Rechercher des mises à jour", "Check for updates"),
@@ -916,7 +938,7 @@ mod linux_tray {
         let mut data = img.rgba().to_vec();
         for px in data.chunks_exact_mut(4) { px.rotate_right(1) } // RGBA -> ARGB32 (network byte order)
         let icon = Icon { width: img.width() as i32, height: img.height() as i32, data };
-        Ok(Tray { app: app.clone(), icon }.spawn()?)
+        Ok(Tray { app: app.clone(), icon, status: tx("Serveur : vérification…", "Server: checking…") }.spawn()?)
     }
 }
 
@@ -980,11 +1002,17 @@ fn main() {
             #[cfg(target_os = "linux")]
             app.manage(linux_tray::spawn(app.handle(), Image::from_bytes(png)?)?);
             #[cfg(not(target_os = "linux"))]
+            let status = MenuItem::with_id(app, "status", tx("Serveur : vérification…", "Server: checking…"), false, None::<&str>)?;
+            #[cfg(not(target_os = "linux"))]
+            app.manage(status.clone()); // updated by watch_servers
+            #[cfg(not(target_os = "linux"))]
             TrayIconBuilder::with_id("main")
                 .icon(Image::from_bytes(png)?)
                 .icon_as_template(true)
                 .tooltip("Lightwarden")
                 .menu(&Menu::with_items(app, &[
+                    &status,
+                    &PredefinedMenuItem::separator(app)?,
                     &MenuItem::with_id(app, "open", tx("Ouvrir Lightwarden", "Open Lightwarden"), true, None::<&str>)?,
                     &MenuItem::with_id(app, "lock", tx("Verrouiller tous les coffres", "Lock all vaults"), true, None::<&str>)?,
                     &MenuItem::with_id(app, "update", tx("Rechercher des mises à jour", "Check for updates"), true, None::<&str>)?,
