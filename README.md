@@ -17,6 +17,8 @@
 - **SSH keys**: import (including encrypted ones), generation and a built-in **SSH agent**.
 - **PIN unlock**.
 - **Password and passphrase generator** (`Cmd/Ctrl+G`): length, character classes, ambiguous characters, EFF word list.
+- **Vault health report**: weak, reused and breached passwords (Have I Been Pwned, k-anonymity: only the first 5 characters of each SHA-1 hash are sent; can be turned off in Settings › Security), sites offering 2FA you have not set up ([2fa.directory](https://2fa.directory)), non-HTTPS URLs.
+- **Password history** with restore, and a **trash** with restore and permanent delete.
 - **Live TOTP codes** on login items, with a countdown and one-click copy (SHA-1/256/512, `otpauth://` URIs).
 - **Auto-lock** on inactivity (1 min to 1 hour), or as soon as the window is hidden or minimized; lock or log out.
 - **Clipboard clearing** after 10 s to 5 min; copied secrets are kept out of clipboard history managers.

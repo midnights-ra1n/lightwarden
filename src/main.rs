@@ -4,6 +4,7 @@ mod agent;
 mod api;
 mod biometric;
 mod crypto;
+mod health;
 mod quick;
 mod settings;
 mod ssh;
@@ -202,6 +203,17 @@ async fn delete_item(id: String, s: S<'_>) -> Result<vault::Vault, String> { mut
 async fn restore_item(id: String, s: S<'_>) -> Result<vault::Vault, String> { mutate(s, move |x| x.restore_item(&id)).await }
 #[tauri::command]
 async fn purge_items(id: Option<String>, s: S<'_>) -> Result<vault::Vault, String> { mutate(s, move |x| x.purge(id.as_deref())).await }
+
+/// Network part of the health report for the current account (breached passwords, sites offering TOTP).
+#[tauri::command]
+async fn health_check(s: S<'_>) -> Result<health::Report, String> {
+    let (sess, hibp) = {
+        let a = s.lock().unwrap();
+        (a.sessions.get(&a.current_email()?).cloned().ok_or("Coffre verrouillé.")?, a.store.global.breach_check)
+    };
+    tauri::async_runtime::spawn_blocking(move || { let items = sess.lock().unwrap().vault.items.clone(); health::check(&items, hibp) })
+        .await.map_err(|e| e.to_string())
+}
 
 fn auto_update(app: &AppHandle) -> bool {
     app.state::<Mutex<App>>().lock().unwrap().store.global.auto_update
@@ -955,7 +967,7 @@ fn main() {
         .manage(Mutex::new(agent::Agent::default()))
         .invoke_handler(tauri::generate_handler![
             snapshot, vault, select_account, lock, remove_account, save_settings, copy, open_url, login,
-            sync_vault, create_folder, rename_folder, delete_folder, move_items, save_item, delete_item, restore_item, purge_items,
+            sync_vault, create_folder, rename_folder, delete_folder, move_items, save_item, delete_item, restore_item, purge_items, health_check,
             ssh_parse, ssh_generate, open_text_file, save_text_file,
             update_info, update_check, update_install, french,
             offline_state, totp, activity, set_pin, unlock_pin, set_system, unlock_system, ssh_agent_status, refresh_menu

@@ -61,6 +61,7 @@ const KINDS = [
   { k: 4, label: 'Identités', one: 'Identité', icon: 'user' },
   { k: 2, label: 'Notes sécurisées', one: 'Note sécurisée', icon: 'note' },
   { k: 5, label: 'Clés SSH', one: 'Clé SSH', icon: 'terminal' },
+  { k: -2, label: 'Santé du coffre', one: 'Identifiant à risque', icon: 'alert' },
   { k: -1, label: 'Corbeille', one: 'Élément supprimé', icon: 'trash' },
 ];
 const kindOf = (k) => KINDS.find((x) => x.k === k) || KINDS[1];
@@ -97,6 +98,7 @@ const st = {
   edit: null, dirty: false, // item being created/edited
 };
 const collapsed = new Set(store.get('collapsed', []));
+let healthNet = null; // network part of the health report: { email, pw: id -> password checked, breached, totp_sites, busy }
 
 const account = () => snap.accounts[snap.current];
 const findItem = (id) => vault.items.find((i) => i.id === id) || vault.trash.find((i) => i.id === id);
@@ -389,7 +391,8 @@ function shellView() {
           <kbd id="q-kbd">${MOD} F</kbd><button class="icon-btn sm hidden" id="q-clear" title="Effacer (Échap)">${ic('x')}</button></div>
         <button class="primary new-btn" id="b-new" title="Nouvel élément (${MOD}+N)">${ic('plus')}</button>
       </div>
-      <div class="list-h"><b id="list-title"></b><span id="list-count"></span><button class="ghost sm hidden" id="b-empty">Vider la corbeille</button></div>
+      <div class="list-h"><b id="list-title"></b><span id="list-count"></span><button class="ghost sm hidden" id="b-empty">Vider la corbeille</button><button class="ghost sm hidden" id="b-health">Revérifier</button></div>
+      <p class="list-note hidden" id="health-note"></p>
       <div class="items" id="items" tabindex="0" role="listbox"></div>
     </section>
     <main class="detail" id="detail"></main>
@@ -404,6 +407,7 @@ function bindShell() {
   $('#b-keys').onclick = openShortcuts;
   $('#b-gen').onclick = () => openGenerator();
   $('#b-empty').onclick = emptyTrash;
+  $('#b-health').onclick = checkHealth;
   $('#b-new').onclick = (e) => openNewMenu(e.currentTarget);
   $('#b-newfolder').onclick = (e) => { e.stopPropagation(); newFolder(''); };
   const q = $('#q');
@@ -416,6 +420,7 @@ function bindShell() {
     st.kind = +b.dataset.kind;
     if (st.kind === 0) st.folder = '';
     renderSidebar(); renderList();
+    if (st.kind === -2 && healthNet?.email !== account().email) checkHealth();
   };
 
   const tree = $('#tree');
@@ -586,7 +591,7 @@ async function deleteItem(it) {
     if (await mutate('purge_items', { id: it.id }, 'Élément supprimé définitivement')) { st.selId = null; renderSidebar(); renderList(); }
     return;
   }
-  if (!await confirmModal('Supprimer l’élément', `Envoyer <b>${esc(it.name)}</b> à la corbeille ? Vous pourrez le restaurer depuis le coffre web.`, 'Supprimer')) return;
+  if (!await confirmModal('Supprimer l’élément', `Envoyer <b>${esc(it.name)}</b> à la corbeille ? Vous pourrez le restaurer depuis la corbeille.`, 'Supprimer')) return;
   if (await mutate('delete_item', { id: it.id }, 'Élément envoyé à la corbeille')) { st.selId = null; st.edit = null; renderSidebar(); renderList(); }
 }
 
@@ -613,7 +618,7 @@ function renderSidebar() {
   $('#acct').innerHTML = `<span class="av">${esc(acc.email[0]?.toUpperCase() || '?')}</span>
     <span class="who"><b>${esc(acc.email)}</b><span>${esc(serverLabel(acc))}</span></span>${ic('chevUpDown', 'sm')}`;
 
-  const counts = { '-1': vault.trash.length };
+  const counts = { '-1': vault.trash.length, '-2': healthIssues().size };
   for (const it of vault.items) counts[it.kind] = (counts[it.kind] || 0) + 1;
   $('#kinds').innerHTML = KINDS.map((k) =>
     `<div class="row ${st.kind === k.k && (k.k !== 0 || !st.folder) ? 'sel' : ''}" data-kind="${k.k}" ${k.k === 0 ? 'data-drop=""' : ''}>${ic(k.icon)}<span class="label">${k.label}</span><span class="count">${(k.k ? counts[k.k] : vault.items.length) || ''}</span></div>`).join('');
@@ -661,26 +666,36 @@ function subline(it) {
 }
 
 function renderList() {
-  const trash = st.kind === -1;
-  st.list = trash ? L.filterItems(vault.trash, { ...st, kind: 0, folder: '' }) : L.filterItems(vault.items, st);
+  const trash = st.kind === -1, health = st.kind === -2;
+  const issues = health ? healthIssues() : null;
+  st.list = trash ? L.filterItems(vault.trash, { ...st, kind: 0, folder: '' })
+    : health ? L.filterItems(vault.items.filter((i) => issues.has(i.id)), { ...st, kind: 0, folder: '' }) : L.filterItems(vault.items, st);
   $('#b-empty').classList.toggle('hidden', !trash || !vault.trash.length);
+  $('#b-health').classList.toggle('hidden', !health);
+  $('#b-health').disabled = !!healthNet?.busy;
+  $('#health-note').classList.toggle('hidden', !health);
+  if (health) $('#health-note').textContent = snap.global.breach_check
+    ? 'Vérification des fuites : Lightwarden envoie à Have I Been Pwned (api.pwnedpasswords.com) les 5 premiers caractères de l’empreinte SHA-1 de chaque mot de passe, jamais le mot de passe ni le reste de l’empreinte. Désactivable dans Paramètres › Sécurité.'
+    : 'Vérification des fuites désactivée : aucune requête n’est envoyée à Have I Been Pwned. Réactivable dans Paramètres › Sécurité.';
   if (!st.edit && st.selId && !st.list.some((i) => i.id === st.selId)) st.selId = null;
-  const title = st.query ? `Résultats pour « ${st.query} »` : st.folder && !trash ? leaf(st.folder) : kindOf(st.kind).label;
+  const title = st.query ? `Résultats pour « ${st.query} »` : st.folder && st.kind >= 0 ? leaf(st.folder) : kindOf(st.kind).label;
   $('#list-title').textContent = title;
-  $('#list-count').textContent = `${st.list.length} élément${st.list.length > 1 ? 's' : ''}`;
+  $('#list-count').textContent = health && healthNet?.busy ? 'Vérification…' : `${st.list.length} élément${st.list.length > 1 ? 's' : ''}`;
   const quick = snap.global.quick_copy;
   $('#items').innerHTML = st.list.length ? st.list.map((it) => `
     <div class="item ${it.id === st.selId ? 'sel' : ''}" data-id="${esc(it.id)}" draggable="true" role="option" aria-selected="${it.id === st.selId}">
       ${favicon(it)}
       <div class="meta">
         <div class="name" translate="no">${L.highlight(it.name, st.query)}</div>
-        <div class="sub">${subline(it) || esc(kindOf(it.kind).one)}</div>
+        <div class="sub">${issues ? issues.get(it.id).map((k) => `<span class="tag">${ISSUES[k][0]}</span>`).join('') : subline(it) || esc(kindOf(it.kind).one)}</div>
         ${st.query && it.folder ? `<div class="path" translate="no">${ic('folder')}${esc(it.folder)}</div>` : ''}
       </div>
       ${quick && it.kind === 1 ? `<div class="quick">
         <button class="icon-btn sm" data-quick="u" title="Copier le nom d'utilisateur" ${it.data.username ? '' : 'disabled'}>${ic('user', 'sm')}</button>
         <button class="icon-btn sm" data-quick="p" title="Copier le mot de passe" ${it.data.password ? '' : 'disabled'}>${ic('key', 'sm')}</button></div>` : ''}
     </div>`).join('')
+    : health && !st.query ? `<div class="empty"><div class="bubble">${ic('check')}</div><b>Aucun problème détecté</b>
+        <span>Vos identifiants sont en bonne santé.</span></div>`
     : `<div class="empty"><div class="bubble">${ic(st.query ? 'search' : 'folder')}</div>
         <b>${st.query ? 'Aucun résultat' : 'Aucun élément'}</b>
         <span>${st.query ? 'Essayez avec d’autres mots-clés.' : 'Créez un élément avec <kbd>' + MOD + ' N</kbd> ou glissez-en un ici.'}</span></div>`;
@@ -730,8 +745,50 @@ const historyBlock = (it) => !it.history?.length ? '' : `<div class="group"><div
   const key = `h${i}`, shown = st.revealed.has(key);
   return `<div class="field"><div class="fv"><label translate="no">${esc(fmtDate(h.date))}</label><div translate="no" class="val">${shown ? colorPw(h.password) : '••••••••••••'}</div></div>
     <button class="icon-btn" data-act="reveal" data-k="${key}" title="${shown ? 'Masquer' : 'Afficher'}">${ic(shown ? 'eyeOff' : 'eye')}</button>
-    <button class="icon-btn" data-act="copy-hist" data-k="${i}" title="Copier">${ic('copy')}</button></div>`;
+    <button class="icon-btn" data-act="copy-hist" data-k="${i}" title="Copier">${ic('copy')}</button>
+    ${inTrash(it) ? '' : `<button class="icon-btn" data-act="restore-hist" data-k="${i}" title="Restaurer ce mot de passe">${ic('undo')}</button>`}</div>`;
 }).join('')}</div>`;
+
+async function restoreHist(it, i) {
+  const h = it.history[i];
+  if (!h || ro() || !await confirmModal('Restaurer le mot de passe', 'Remettre ce mot de passe en place ? Le mot de passe actuel sera ajouté à l’historique.', 'Restaurer')) return;
+  const item = { id: it.id, kind: it.kind, name: it.name, notes: it.notes, folder: it.folder, data: { ...it.data, password: h.password } };
+  if (await mutate('save_item', { item }, 'Mot de passe restauré')) { st.revealed.clear(); renderSidebar(); renderList(); }
+}
+
+/* ---------- vault health ---------- */
+const ISSUES = {
+  breached: ['Fuite', (n) => `Ce mot de passe apparaît ${n} fois dans des fuites de données. Changez-le.`],
+  weak: ['Faible', () => 'Mot de passe faible : facile à deviner.'],
+  reused: ['Réutilisé', () => 'Mot de passe utilisé sur plusieurs identifiants.'],
+  no2fa: ['Sans 2FA', () => 'Ce site propose la double authentification (TOTP), mais aucune clé n’est enregistrée.'],
+  http: ['HTTP', () => 'L’adresse utilise HTTP : la connexion n’est pas chiffrée.'],
+};
+
+/** Health issues of the current vault (id -> issue keys), with the last network check of this account. */
+function healthIssues() {
+  const n = healthNet?.email === account().email ? healthNet : null;
+  // a breach result only holds while the password is still the one that was checked
+  const breached = !snap.global.breach_check ? {} : Object.fromEntries(Object.entries(n?.breached || {}).filter(([id]) => vault.items.find((i) => i.id === id)?.data.password === n.pw[id]));
+  return L.health(vault.items, { breached, totpSites: n?.totp_sites || null });
+}
+
+async function checkHealth() {
+  const h = healthNet = { email: account().email, busy: true, pw: Object.fromEntries(vault.items.map((i) => [i.id, i.data.password])) };
+  renderList();
+  try { Object.assign(h, await invoke('health_check')); } catch (e) { toast(String(e), true); }
+  h.busy = false;
+  if (h !== healthNet) return; // superseded (new check, lock)
+  if (!h.breached && snap.global.breach_check) toast('Impossible de vérifier les fuites : Have I Been Pwned injoignable.', true);
+  else if (!h.totp_sites) toast('Liste des sites 2FA injoignable : vérification 2FA ignorée.', true);
+  if (vault) { renderSidebar(); renderList(); }
+}
+
+const healthBlock = (it) => {
+  const list = st.kind === -2 && healthIssues().get(it.id);
+  return list ? `<div class="group"><div class="group-h">Santé</div>${list.map((k) =>
+    `<div class="field health-row">${ic('alert')}<span>${ISSUES[k][1](healthNet?.breached?.[it.id])}</span></div>`).join('')}</div>` : '';
+};
 
 /* ---------- TOTP (live code of the selected login) ---------- */
 let totpTimer = null, totpState = null, totpGen = 0;
@@ -795,7 +852,7 @@ function renderDetail() {
         <button class="icon-btn" data-act="delete" title="Supprimer définitivement">${ic('trash')}</button>` : `<button class="ghost" data-act="edit" title="Modifier (${MOD}+E)">${ic('pencil')}Modifier</button>
         <button class="icon-btn" data-act="delete" title="Supprimer (Suppr)">${ic('trash')}</button>`}
       </div></div>
-    ${groups}${historyBlock(it)}${totp ? totpBlock() : ''}${sshActions}
+    ${healthBlock(it)}${groups}${historyBlock(it)}${totp ? totpBlock() : ''}${sshActions}
     ${it.notes ? `<div class="group"><div class="group-h">Notes</div><div class="notes" translate="no">${esc(it.notes)}</div></div>` : ''}
     ${!groups && !it.notes ? '<p class="muted">Cet élément est vide.</p>' : ''}
   </div>`;
@@ -808,6 +865,7 @@ function renderDetail() {
       case 'copy': return copyText(it.data[key], b.dataset.label);
       case 'copy-totp': return copyText(totpState?.code, 'Code TOTP');
       case 'copy-hist': return copyText(it.history[key]?.password, 'Ancien mot de passe');
+      case 'restore-hist': return restoreHist(it, +key);
       case 'open': return openUri(it);
       case 'reveal': st.revealed.has(key) ? st.revealed.delete(key) : st.revealed.add(key); return renderDetail();
       case 'edit': return startEdit();
@@ -1009,7 +1067,7 @@ async function saveEdit() {
   st.selId = id;
   if (id) {
     const it = vault.items.find((i) => i.id === id);
-    if (it && !L.filterItems([it], st).length) { st.query = ''; $('#q').value = ''; st.kind = 0; st.folder = it.folder; renderSidebar(); }
+    if (it && !(st.kind === -2 ? healthIssues().has(it.id) : L.filterItems([it], st).length)) { st.query = ''; $('#q').value = ''; st.kind = 0; st.folder = it.folder; renderSidebar(); }
   }
   renderList();
   select(id);
@@ -1296,6 +1354,7 @@ function openSettings() {
     ['Sécurité', () => sel('account', 'timeout', "Délai d'expiration de la session", '« Immédiatement » verrouille dès que la fenêtre est masquée ou réduite.')
       + sel('account', 'timeout_action', "Action à l'expiration")
       + chk('account', 'unlock_pin', 'Déverrouiller avec un code PIN')
+      + chk('global', 'breach_check', 'Vérifier les fuites de mots de passe (Have I Been Pwned)', 'Pour le rapport de santé du coffre, envoie à api.pwnedpasswords.com les 5 premiers caractères de l’empreinte SHA-1 de chaque mot de passe (k-anonymat) : ni le mot de passe, ni l’empreinte complète, ni votre e-mail. Désactivé, aucune requête n’est faite et les fuites ne sont plus détectées. Tous les comptes.')
       + (snap.biometric ? chk('account', 'unlock_system', "Déverrouiller avec l'authentification du système", 'Touch ID, Windows Hello ou le mot de passe de la session. Le mot de passe maître est demandé après un redémarrage de Lightwarden.') : '')],
     ['Préférences', () => sel('account', 'clipboard_clear', 'Effacer le presse-papiers', 'Efface automatiquement les valeurs copiées de votre presse-papiers.')
       + chk('account', 'minimize_on_copy', 'Réduire lors de la copie dans le presse-papiers', "Réduit l'application lors de la copie des données d'un élément.")
@@ -1597,6 +1656,6 @@ for (const ev of ['keydown', 'mousedown', 'mousemove', 'wheel', 'touchstart']) {
   addEventListener(ev, () => { const n = Date.now(); if (n - lastAct > 5000) { lastAct = n; invoke('activity').catch(() => {}); } }, { capture: true, passive: true });
 }
 
-listen('locked', () => { Object.assign(st, { selId: null, edit: null, dirty: false }); refresh(); });
+listen('locked', () => { healthNet = null; Object.assign(st, { selId: null, edit: null, dirty: false }); refresh(); });
 listen('unlocked', () => refresh()); // unlocked from the menu bar panel
 refresh().catch((e) => { document.body.textContent = 'Erreur : ' + e; });

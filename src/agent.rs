@@ -176,12 +176,22 @@ fn wait_unlocked(app: &AppHandle) {
         !a.sessions.is_empty() || a.store.accounts.is_empty()
     };
     if ready(app) { return; }
-    show_main(app);
+    let w = raise(app);
     let _ = app.emit("ssh-unlock-request", ());
     let t = Instant::now();
     while !ready(app) && t.elapsed() < UNLOCK_WAIT {
         std::thread::sleep(Duration::from_millis(300));
     }
+    if let Some(w) = w { let _ = w.set_always_on_top(false); }
+}
+
+/// Shows the main window floating above every other: a background app cannot take the focus itself
+/// (macOS 14+ ignores activateIgnoringOtherApps, Windows refuses SetForegroundWindow), so it would open behind.
+fn raise(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let w = app.get_webview_window("main")?;
+    let _ = w.set_always_on_top(true);
+    show_main(app);
+    Some(w)
 }
 
 fn identities(app: &AppHandle) -> Vec<u8> {
@@ -200,6 +210,7 @@ fn identities_answer(ks: &[VaultKey]) -> Vec<u8> {
 }
 
 fn sign(app: &AppHandle, blob: &[u8], data: &[u8], flags: u32) -> Option<Vec<u8>> {
+    wait_unlocked(app); // a client may have listed the keys before the vault got locked
     let k = keys(app).into_iter().find(|k| k.blob == blob)?;
     if !approve(app, &k) { return None; }
     sign_answer(&k.key, data, flags)
@@ -237,7 +248,11 @@ fn approve(app: &AppHandle, k: &VaultKey) -> bool {
     let mode = app.state::<Mutex<App>>().lock().unwrap().store.global.ssh_approval; // 0 always ask, 1 until lock, 2 never
     if mode == 2 || (mode == 1 && app.state::<A>().lock().unwrap().approved.contains(&k.blob)) { return true; }
     let fr = french();
-    let ok = app.dialog()
+    let main = app.get_webview_window("main");
+    let (hidden, minimized) = main.as_ref().map_or((false, false), |w| (!w.is_visible().unwrap_or(true), w.is_minimized().unwrap_or(false)));
+    // attached to the floating main window, else the dialog opens behind the app that asked
+    let w = raise(app);
+    let mut d = app.dialog()
         .message(if fr {
             format!("Une application demande à utiliser la clé SSH « {} ».\n\nAutoriser cette connexion ?", k.name)
         } else {
@@ -248,8 +263,13 @@ fn approve(app: &AppHandle, k: &VaultKey) -> bool {
         .buttons(MessageDialogButtons::OkCancelCustom(
             (if fr { "Autoriser" } else { "Allow" }).into(),
             (if fr { "Refuser" } else { "Deny" }).into(),
-        ))
-        .blocking_show();
+        ));
+    if let Some(w) = &w { d = d.parent(w); }
+    let ok = d.blocking_show();
+    if let Some(w) = w {
+        let _ = w.set_always_on_top(false);
+        if minimized { let _ = w.minimize(); } else if hidden { let _ = w.hide(); }
+    }
     if ok && mode == 1 { app.state::<A>().lock().unwrap().approved.insert(k.blob.clone()); }
     ok
 }
